@@ -166,7 +166,7 @@ def _metadata(tree, info, raw):
     tree.add(fields, "Captured length", len(raw))
     tree.add(fields, "Wire length", wire if wire else "Unknown")
     tree.add(fields, "Link type", getattr(info, "link_type", None))
-    tree.add(fields, "Decoding scope", "Selected frame only; no IP fragment or TCP stream reassembly. Checksums are not validated.")
+    tree.add(fields, "Decoding scope", "Selected frame only; TCP payload is reassembled separately for Follow Stream. No IP fragment reassembly; checksums are not validated.")
     if wire and wire > len(raw):
         tree.add(fields, "Truncated capture", f"{wire - len(raw)} wire bytes not captured.")
     elif wire and wire < len(raw):
@@ -253,7 +253,7 @@ def _decode_layer(tree, layer, info, quoted=False):
                 tree.add(analysis, "Observation", note)
             if len(notes) > MAX_ITEMS:
                 tree.add(analysis, "Display limit", "Additional analysis observations omitted.")
-            tree.add(analysis, "Limitations", "Heuristic capture-order observations, not proof of loss or retransmission; missing, reordered or offloaded packets and reused connections can mislead. No stream reassembly or window scaling applied.")
+            tree.add(analysis, "Limitations", "Heuristic capture-order observations, not proof of loss or retransmission; missing, reordered or offloaded packets and reused connections can mislead. Follow Stream retains a bounded payload view; window scaling is not applied.")
     elif isinstance(layer, UDP):
         fields = tree.add(roots, "UDP", f"{layer.sport} → {layer.dport} · Length {layer.len}")
         _fields(tree, fields, layer, (("sport", "Source port"), ("dport", "Destination port"),

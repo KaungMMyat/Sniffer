@@ -50,10 +50,12 @@ class DumpcapRecorder:
         if self.bpf_filter:
             command += ["-f", self.bpf_filter]
 
-        flags = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if sys.platform == "win32" else 0
-        )
+        flags = 0
+        if sys.platform == "win32":
+            # CREATE_NEW_PROCESS_GROUP lets stop() send CTRL_BREAK_EVENT;
+            # CREATE_NO_WINDOW stops a black console window flashing up from a
+            # packaged (console-less) app.
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         self.process = subprocess.Popen(
             command,
             stdout=subprocess.DEVNULL,

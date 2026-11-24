@@ -23,6 +23,7 @@ class PacketSniffer:
         self.socket = None
         self.running = False
         self.last_stats = None
+        self.bad_frames = 0
 
     # --------------------------------------------------------------------------
     def start(self):
@@ -54,6 +55,7 @@ class PacketSniffer:
             self.sniffer.start()
             self.running = True
             self.last_stats = (0, 0)
+            self.bad_frames = 0
         except Exception as error:
             self.running = False
             self.sniffer = None
@@ -108,13 +110,17 @@ class PacketSniffer:
 
     # --------------------------------------------------------------------------
     def _packet_handler(self, packet):
+        """Deliver one frame to the app without ever raising.
+
+        Scapy reads an exception from this callback as a dead socket: it closes
+        the capture handle and the whole session ends, while the UI still says
+        "Capturing". A malformed frame off the wire is therefore counted and
+        skipped rather than allowed to propagate.
+        """
 
         try:
             if self.packet_callback:
                 self.packet_callback(packet)
 
         except Exception:
-            import traceback
-
-            traceback.print_exc()
-            raise
+            self.bad_frames += 1

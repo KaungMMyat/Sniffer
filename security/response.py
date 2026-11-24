@@ -11,9 +11,13 @@ import ipaddress
 import os
 import socket
 import subprocess
+import time
 
 RULE_PREFIX = "SnifferBlock-"
 _CREATE_NO_WINDOW = 0x08000000
+# netsh can hang when the firewall service is busy; the call runs on the UI
+# thread, so it must come back.
+_NETSH_TIMEOUT = 20
 
 
 class ResponseError(RuntimeError):
@@ -41,8 +45,28 @@ def is_protected(address: str) -> bool:
     return address.strip() in protected_ips()
 
 
+# The route table, hostname and DNS servers are read at most this often. The
+# first scapy route lookup costs over a second, and the UI asks on every
+# block request.
+_PROTECTED_CACHE_SECONDS = 60.0
+_protected_cache = (0.0, frozenset())
+
+
 def protected_ips() -> set:
     """Loopback, the default gateway, this host's addresses, and DNS servers."""
+    global _protected_cache
+
+    now = time.monotonic()
+    stamp, cached = _protected_cache
+    if cached and now - stamp < _PROTECTED_CACHE_SECONDS:
+        return set(cached)
+
+    addresses = _protected_ips()
+    _protected_cache = (now, frozenset(addresses))
+    return set(addresses)
+
+
+def _protected_ips() -> set:
     addresses = {"127.0.0.1", "::1"}
 
     try:
@@ -172,13 +196,26 @@ def _require_admin() -> None:
 
 
 def _run(args):
-    return subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_NETSH_TIMEOUT,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args,
+            returncode=1,
+            stdout="",
+            stderr=f"netsh did not answer within {_NETSH_TIMEOUT} seconds.",
+        )
+    except OSError as error:
+        return subprocess.CompletedProcess(
+            args, returncode=1, stdout="", stderr=str(error)
+        )
 
 
 def _output(result) -> str:

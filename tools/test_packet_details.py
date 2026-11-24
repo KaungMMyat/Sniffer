@@ -103,7 +103,8 @@ class DecoderTests(unittest.TestCase):
         self.assertIn("captured bytes", frame.value)
         self.assertEqual(value_of(frame.children, "Timestamp (epoch seconds)"), "1700000000.25")
         self.assertEqual(value_of(frame.children, "Truncated capture"), "40 wire bytes not captured.")
-        self.assertIn("no IP fragment or TCP stream reassembly", text_of(nodes))
+        self.assertIn("TCP payload is reassembled separately for Follow Stream", text_of(nodes))
+        self.assertIn("No IP fragment reassembly", text_of(nodes))
 
     def test_non_ethernet_link_types(self):
         for packet in (
@@ -392,6 +393,42 @@ class UITests(unittest.TestCase):
         self.assertFalse(details["content"].visible)
         self.assertEqual(details["content"].controls, [])
         self.assertEqual(details["sections"], [])
+
+
+    def test_stream_context_controls_follow_action(self):
+        details = create_packet_details()
+        self.assertTrue(details["follow"].disabled)
+        self.assertFalse(details["stream_status"].visible)
+        info = packet_info(ethernet() / ipv4() / TCP(sport=12345, dport=443), tcp_stream=4)
+        render_packet_details(
+            details, info,
+            stream_summary="TCP stream 4 · 20 bytes retained",
+            follow_enabled=True,
+        )
+        self.assertIn("192.0.2.1:12345", details["subtitle"].value)
+        self.assertIn("198.51.100.2:443", details["subtitle"].value)
+        self.assertIn("54 bytes", details["subtitle"].value)
+        self.assertEqual(details["stream_text"].value, "TCP stream 4 · 20 bytes retained")
+        self.assertTrue(details["stream_status"].visible)
+        self.assertFalse(details["follow"].disabled)
+
+        render_packet_details(details, packet_info(
+            ethernet() / ARP(hwsrc=SOURCE_MAC, psrc="192.0.2.1", pdst="192.0.2.2"),
+            protocol="ARP", app_protocol="ARP", src_port="", dst_port="",
+        ))
+        self.assertTrue(details["follow"].disabled)
+        self.assertFalse(details["stream_status"].visible)
+        render_packet_details(details, None)
+        self.assertEqual(details["subtitle"].value, "")
+        self.assertFalse(details["stream_status"].visible)
+
+    def test_tcp_stream_without_explicit_summary_remains_explicit(self):
+        details = create_packet_details()
+        render_packet_details(details, packet_info(
+            ethernet() / ipv4() / TCP(sport=12345, dport=443), tcp_stream=7,
+        ))
+        self.assertIn("TCP stream 7", details["stream_text"].value)
+        self.assertTrue(details["follow"].disabled)
 
 
 if __name__ == "__main__":

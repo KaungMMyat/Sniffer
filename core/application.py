@@ -5,6 +5,7 @@ application can be tested and extended without touching startup code.
 """
 
 import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import flet as ft
 
 from capture.bpf import validate_bpf
 from capture.controller import CaptureController
-from capture.interfaces import get_interfaces
+from capture.interfaces import capture_backend_status, get_interfaces
 from capture.pcap_reader import is_supported_capture, read_capture
 from capture.recorder import DumpcapRecorder
 from core.packet_store import PacketStore
@@ -21,9 +22,10 @@ from security import SecurityEngine, response
 from security.alert import MAX_EVIDENCE_PACKETS
 from ui import theme
 from ui.alert_panel import create_alert_row, severity_color
-from ui.evidence_panel import create_evidence_header_row, create_evidence_row
+from ui.evidence_panel import create_evidence_dialog, create_evidence_row
 from ui.main_view import create_main_view
 from ui.packet_details import render_packet_details
+from ui.stream_dialog import create_stream_dialog
 from ui.packet_table import (
     ZOOM_LEVELS,
     apply_header_zoom,
@@ -43,18 +45,70 @@ MAX_DISPLAY_PACKETS = 500
 # happens every 150 ms and the window stops responding. Render only the
 # newest slice per tick; every packet is still stored, counted and exportable.
 MAX_ROWS_PER_FLUSH = 60
+# Live capture can outpace the UI, so every flush must leave work for later
+# instead of holding the event loop until the queues become empty.
+MAX_PACKETS_PER_FLUSH = 1000
+MAX_ALERTS_PER_FLUSH = 5
 THEME_PREFERENCE_KEY = "sniffer.ui.dark_mode"
 FLUSH_INTERVAL = 0.15
-RECORDINGS_DIR = Path(__file__).resolve().parent.parent / "captures"
 # Parsed packets waiting for the UI. Above this the file reader pauses, so a
 # large capture cannot hold thousands of dissected Scapy objects in memory.
 MAX_PENDING_LOAD = 2000
+
+
+def recordings_dir():
+    """Return the folder for recordings, creating it if needed.
+
+    A packaged ``.exe`` runs from a read-only temporary directory, so the
+    recording folder has to come from the app's own storage location rather
+    than from next to the source files.
+    """
+    storage = os.environ.get("FLET_APP_STORAGE_DATA")
+    if storage:
+        base = Path(storage) / "captures"
+    else:
+        root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        base = (Path(root) if root else Path.home()) / "sniffX" / "captures"
+
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return base
+
+
+def _log(message):
+    """Append a diagnostic line when SNIFFX_LOG points at a file.
+
+    A packaged windowed app has no console, so ``print`` reaches nobody. The
+    variable is opt-in: support can ask for a log without a build switch.
+    """
+    path = os.environ.get("SNIFFX_LOG")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except OSError:
+        pass
 
 
 class SnifferApplication:
     def __init__(self, page: ft.Page):
         self.page = page
         self.interfaces = get_interfaces()
+        # Only costs anything when there is nothing to show.
+        self.no_interface_reason = (
+            None if self.interfaces else capture_backend_status(self.interfaces)
+        )
+        # Without elevation Npcap refuses to open an adapter, and the failure
+        # looks like a broken network rather than a missing permission.
+        self.admin_notice = (
+            "Live capture is usually blocked unless sniffX runs as "
+            "administrator. Right-click the app and choose "
+            "\"Run as administrator\" if no packets appear."
+            if self.interfaces and not response.is_admin() else None
+        )
         self.selected_interface = (
             self.interfaces[0]["name"] if self.interfaces else None
         )
@@ -72,6 +126,7 @@ class SnifferApplication:
         self.active_filter = ""
         self.matching_count = 0
         self.selected_packet_number = None
+        self.selected_packet = None
         self.zoom = 1.0
         # Scroll offset and visible height last reported by the packet list;
         # the height stays None until the list has been laid out once.
@@ -79,6 +134,8 @@ class SnifferApplication:
         self._list_height = None
         self.theme_touched = False
         self._stopping = False
+        self._closing = False
+        self._flush_failed = False
         self._loading = False
         self._saving = False
         # Set while the table shows a file; Npcap counters do not apply then.
@@ -94,6 +151,8 @@ class SnifferApplication:
             self.stop_capture,
             self.toggle_theme,
             self._select_interface,
+            self.no_interface_reason,
+            self.admin_notice,
         )
         self._wire_events()
 
@@ -125,10 +184,26 @@ class SnifferApplication:
         self.page.run_task(self._flush_loop)
 
     def _on_close(self, e=None):
-        # Never leave dumpcap recording after the window is gone.
-        if self.recorder is not None:
-            self.recorder.stop()
-            self.recorder = None
+        """Stop every background worker before the window disappears.
+
+        An open capture handle keeps the Npcap thread alive, and a running
+        flush loop keeps the event loop alive, so either one can leave the
+        process behind after the window is gone.
+        """
+        self._closing = True
+        # Never leave dumpcap recording after the window is gone. A stuck
+        # recorder must not stop the capture handle from being closed too.
+        recorder = self.recorder
+        self.recorder = None
+        if recorder is not None:
+            try:
+                recorder.stop()
+            except Exception:
+                pass
+        try:
+            self.controller.stop()
+        except Exception:
+            pass
 
     def _wire_events(self):
         ui = self.ui
@@ -138,6 +213,7 @@ class SnifferApplication:
         ui["filter_field"].on_submit = self._apply_display_filter
         ui["clear_filter_button"].on_click = self._clear_display_filter
         ui["follow_live_button"].on_click = self._follow_live
+        ui["packet_details"]["follow"].on_click = self._follow_selected_stream
         ui["clear_button"].on_click = self._clear_packets
         ui["save_pcap_item"].on_click = (
             lambda _: self.page.run_task(self._export_packets, "pcap")
@@ -158,6 +234,7 @@ class SnifferApplication:
         ui["zoom_reset_button"].on_click = lambda _: self._zoom(0)
         ui["packet_list"].on_scroll = self._on_packet_list_scroll
         ui["packet_list"].on_size_change = self._on_packet_list_resize
+        ui["packet_list_wrapper"].on_hover = self._on_packet_list_hover
         ui["security_panel"]["clear"].on_click = self._clear_alerts
         ui["security_panel"]["details"].on_click = self._show_alerts_dialog
         ui["security_panel"]["maximize"].on_click = self._show_evidence_dialog
@@ -199,13 +276,13 @@ class SnifferApplication:
         try:
             await self.preferences.set(THEME_PREFERENCE_KEY, is_dark)
         except Exception as error:
-            print(f"Could not save theme preference: {error}")
+            _log(f"Could not save theme preference: {error}")
 
     async def _restore_theme(self):
         try:
             is_dark = await self.preferences.get(THEME_PREFERENCE_KEY)
         except Exception as error:
-            print(f"Could not load theme preference: {error}")
+            _log(f"Could not load theme preference: {error}")
             return
         if isinstance(is_dark, bool) and not self.theme_touched:
             self._set_theme_switches(is_dark)
@@ -253,10 +330,16 @@ class SnifferApplication:
 
     def _update_counts(self):
         shown = len(self.ui["packet_list"].controls)
-        self.ui["packet_capture"].value = (
-            f"{len(self.store.packets):,} captured · "
+        text = (
+            f"{self.store.total_packets:,} captured · "
             f"{self.matching_count:,} matching · showing latest {shown:,}"
         )
+        if self.store.dropped_packets:
+            text += (
+                f" · {self.store.dropped_packets:,} skipped (display fell "
+                "behind)"
+            )
+        self.ui["packet_capture"].value = text
 
     def _apply_capture_preset(self, e):
         expression = e.control.value
@@ -282,6 +365,9 @@ class SnifferApplication:
         if dropped:
             text += " — packets are being lost"
             color = theme.ERROR
+        bad = self.controller.bad_frames()
+        if bad:
+            text += f" · {bad:,} frame(s) could not be read"
         control = self.ui["capture_stats"]
         changed = control.value != text or control.color != color
         control.value = text
@@ -305,6 +391,7 @@ class SnifferApplication:
 
     def _clear_selection(self):
         self.selected_packet_number = None
+        self.selected_packet = None
         render_packet_details(self.ui["packet_details"], None)
 
     def _render_packet_list(self, packets):
@@ -322,7 +409,12 @@ class SnifferApplication:
 
     def _show_packet_details(self, packet_info):
         self.selected_packet_number = packet_info.number
-        render_packet_details(self.ui["packet_details"], packet_info)
+        self.selected_packet = packet_info
+        summary, follow_enabled = self._tcp_stream_context(packet_info)
+        render_packet_details(
+            self.ui["packet_details"], packet_info,
+            stream_summary=summary, follow_enabled=follow_enabled,
+        )
 
         # Keep the selected row in view while the capture continues.
         self.ui["packet_list"].auto_scroll = False
@@ -333,12 +425,63 @@ class SnifferApplication:
             )
         self.page.update()
 
+    def _tcp_stream_context(self, packet_info):
+        stream_id = getattr(packet_info, "tcp_stream", None)
+        if stream_id is None:
+            return None, False
+        record = self.controller.tcp_stream(stream_id)
+        if record is None:
+            return (
+                f"TCP stream {stream_id} · reassembly data expired or was not "
+                "retained",
+                False,
+            )
+        summary = record.summary_text()
+        if record.truncated:
+            summary += " · bounded reassembly limit reached"
+        return summary, True
+
+    def _follow_selected_stream(self, e=None):
+        packet_info = self.selected_packet
+        if packet_info is None:
+            self._show_message("No packet selected", "Select a packet first.")
+            return
+        stream_id = getattr(packet_info, "tcp_stream", None)
+        if stream_id is None:
+            self._show_message(
+                "Follow Stream unavailable",
+                "The selected packet is not part of a decoded TCP stream.",
+            )
+            return
+        record = self.controller.tcp_stream(stream_id)
+        if record is None:
+            self._show_message(
+                "Stream not available",
+                "TCP reassembly data for this stream expired or exceeded the "
+                "bounded retention limit. The packet details remain available.",
+            )
+            return
+        self.page.show_dialog(create_stream_dialog(
+            record,
+            self.page.pop_dialog,
+            packets=[
+                packet for packet in self.store.packets
+                if packet.tcp_stream == stream_id
+            ],
+            on_select=self._select_packet_in_dialog,
+        ))
+
     # ------------------------------------------------------------------
     # Batched UI updates
     # ------------------------------------------------------------------
 
-    def _process_pending(self):
-        """Drain queued packets/alerts and redraw the UI once."""
+    def _process_pending(self, draw=True):
+        """Drain queued packets/alerts and redraw the UI once.
+
+        ``draw=False`` still updates the store and the counters but skips row
+        creation and the frame update, for the moments where the whole table is
+        redrawn immediately afterwards.
+        """
         stats_changed = self._update_capture_stats()
         if not self.store.has_pending:
             if stats_changed:
@@ -346,23 +489,24 @@ class SnifferApplication:
             return
 
         new_matching = []
-        for packet_info, raw_packet in self.store.drain_packets():
-            self.store.packets.append(packet_info)
-            # Share the same bytes with packet details rather than retaining Scapy objects.
-            self.store.raw_packets.append(packet_info.raw_frame)
+        for packet_info, raw_packet in self.store.drain_packets(
+            MAX_PACKETS_PER_FLUSH
+        ):
+            self.store.remember(packet_info)
             if matches_filter(packet_info, self.active_filter):
                 self.matching_count += 1
                 new_matching.append(packet_info)
 
-        for alert in self.store.drain_alerts():
+        for alert in self.store.drain_alerts(MAX_ALERTS_PER_FLUSH):
             self._render_alert(alert)
 
-        self._append_rows(new_matching)
-        self._update_empty_state()
+        if draw:
+            self._append_rows(new_matching)
+            self._update_empty_state()
         self._update_counts()
-
         self._update_actions()
-        self.page.update()
+        if draw:
+            self.page.update()
 
     def _append_rows(self, packets):
         """Show new packets by recycling the oldest visible rows.
@@ -400,12 +544,23 @@ class SnifferApplication:
                 )
 
     async def _flush_loop(self):
-        while True:
+        while not self._closing:
             await asyncio.sleep(FLUSH_INTERVAL)
+            # The window may have closed during the sleep.
+            if self._closing:
+                return
             try:
                 self._process_pending()
             except Exception as error:
-                print(f"UI flush error: {error}")
+                # One visible complaint beats a silently frozen table.
+                _log(f"UI flush error: {error}")
+                if not self._flush_failed:
+                    self._flush_failed = True
+                    self._set_status(
+                        "Display problem",
+                        f"The packet table could not be updated: {error}",
+                        "error",
+                    )
 
     # ------------------------------------------------------------------
     # Alerts
@@ -428,11 +583,22 @@ class SnifferApplication:
         )
         panel["latest_text"].tooltip = panel["latest_text"].value
 
-        self.evidence_entries.extend(
-            (alert, packet_info) for packet_info in alert.evidence
-        )
-        self.evidence_entries = self.evidence_entries[-MAX_EVIDENCE_PACKETS:]
-        self._render_evidence()
+        # Rows are appended, never rebuilt. A flood can raise several alerts
+        # per tick; rebuilding all 200 evidence rows for each one kept the
+        # window from responding at all.
+        new_entries = [(alert, packet_info) for packet_info in alert.evidence]
+        self.evidence_entries.extend(new_entries)
+        del self.evidence_entries[:max(
+            0, len(self.evidence_entries) - MAX_EVIDENCE_PACKETS
+        )]
+        for entry_alert, entry_packet in new_entries:
+            panel["list"].controls.append(create_evidence_row(
+                entry_alert, entry_packet, self._show_packet_details
+            ))
+        del panel["list"].controls[:max(
+            0, len(panel["list"].controls) - MAX_EVIDENCE_PACKETS
+        )]
+        self._update_alert_summary()
 
     def _render_evidence(self):
         panel = self.ui["security_panel"]
@@ -440,7 +606,11 @@ class SnifferApplication:
             create_evidence_row(alert, packet_info, self._show_packet_details)
             for alert, packet_info in self.evidence_entries
         ]
-        alerts = len(self.security.alerts)
+        self._update_alert_summary()
+
+    def _update_alert_summary(self):
+        panel = self.ui["security_panel"]
+        alerts = self.security.total_alerts
         packets = len(self.evidence_entries)
         if alerts:
             panel["summary"].value = (
@@ -456,15 +626,20 @@ class SnifferApplication:
         panel["clear"].disabled = not alerts and not packets
 
     def _show_alerts_dialog(self, e=None):
-        alerts = self.security.alerts
+        # Copied first: the capture thread appends while these rows are built.
+        alerts = list(self.security.alerts)
         if not alerts:
             return
         rows = [
             create_alert_row(alert, self._request_block)
             for alert in alerts
         ]
+        total = self.security.total_alerts
+        title = f"Security alerts ({total:,})"
+        if total > len(alerts):
+            title += f" · showing the latest {len(alerts):,}"
         self.page.show_dialog(ft.AlertDialog(
-            title=ft.Text(f"Security alerts ({len(alerts)})"),
+            title=ft.Text(title),
             content=ft.Container(
                 width=820,
                 height=380,
@@ -480,34 +655,14 @@ class SnifferApplication:
     def _show_evidence_dialog(self, e=None):
         if not self.evidence_entries:
             return
-        rows = [
-            create_evidence_row(alert, packet_info, self._select_evidence_packet)
-            for alert, packet_info in self.evidence_entries
-        ]
-        self.page.show_dialog(ft.AlertDialog(
-            title=ft.Text(
-                f"Detected packets ({len(self.evidence_entries)})"
-            ),
-            content=ft.Container(
-                width=880,
-                height=460,
-                content=ft.Column(
-                    expand=True,
-                    spacing=0,
-                    controls=[
-                        create_evidence_header_row(),
-                        ft.ListView(expand=True, spacing=0, controls=rows),
-                    ],
-                ),
-            ),
-            actions=[
-                ft.TextButton(
-                    "Close", on_click=lambda _: self.page.pop_dialog()
-                )
-            ],
+        self.page.show_dialog(create_evidence_dialog(
+            self.evidence_entries,
+            self._select_packet_in_dialog,
+            self.page.pop_dialog,
         ))
 
-    def _select_evidence_packet(self, packet_info):
+    def _select_packet_in_dialog(self, packet_info):
+        """Close whichever dialog is open and select this packet instead."""
         self.page.pop_dialog()
         self._show_packet_details(packet_info)
 
@@ -538,7 +693,9 @@ class SnifferApplication:
                 error=True,
             )
             return
-        if response.is_protected(source):
+        # The first call reads the route table, which costs over a second.
+        protected = await asyncio.to_thread(response.is_protected, source)
+        if protected:
             self._show_message(
                 "Address is protected",
                 f"{source} is your gateway, a DNS server, or one of this "
@@ -604,10 +761,6 @@ class SnifferApplication:
         self._show_message("Firewall updated", message)
 
     def _on_alert(self, alert):
-        print(
-            f"[SECURITY ALERT] {alert.alert_type} from {alert.source}: "
-            f"{alert.description}"
-        )
         self.store.submit_alert(alert)
 
     def _clear_alerts(self, e=None):
@@ -621,6 +774,10 @@ class SnifferApplication:
     # ------------------------------------------------------------------
 
     def _on_packet(self, packet_info, raw_packet):
+        # Nothing drains the queues once the window is closing, and a
+        # capture thread that outlives the app would only burn memory.
+        if self._closing:
+            return
         self.security.inspect(packet_info)
         self.store.submit_packet(packet_info, raw_packet)
 
@@ -707,6 +864,7 @@ class SnifferApplication:
         self.page.update()
 
         self._reset_loaded_state()
+        self.controller.tcp_analyzer.reset()
 
         try:
             # Reading and dissecting a file can take seconds; keep it off the
@@ -716,6 +874,7 @@ class SnifferApplication:
                 path,
                 self._collect_loaded_packet,
                 lambda: self.store.pending_count > MAX_PENDING_LOAD,
+                analyzer=self.controller.tcp_analyzer,
             )
         except Exception as error:
             self._loading = False
@@ -728,8 +887,9 @@ class SnifferApplication:
         self.controller.packet_count = loaded
 
         # The reader outruns the flush loop, which renders only a slice per
-        # tick; finish with a full sync so the table matches the file.
-        self._process_pending()
+        # tick; absorb what is left, then draw the table once from the file.
+        while self.store.has_pending:
+            self._process_pending(draw=False)
         self.matching_count, visible = packet_view(
             self.store.packets, self.active_filter, MAX_DISPLAY_PACKETS
         )
@@ -850,6 +1010,12 @@ class SnifferApplication:
                     self._set_record_status(
                         f"Recording stop failed: {error}", theme.ERROR
                     )
+            # Finish queued packets without drawing: the table is rebuilt in
+            # full below, and drawing each batch here froze the window for
+            # seconds on a large backlog.
+            while self.store.has_pending:
+                self._process_pending(draw=False)
+                await asyncio.sleep(0)
             self._set_status(
                 "Stopped", "Capture stopped. You can export or clear packets."
             )
@@ -891,20 +1057,22 @@ class SnifferApplication:
             return
 
         timestamp = time.strftime("%Y%m%d_%H%M%S")
-        path = RECORDINGS_DIR / f"capture_{timestamp}.pcap"
+        folder = recordings_dir()
+        path = folder / f"capture_{timestamp}.pcap"
         recorder = DumpcapRecorder(interface, str(path), bpf_filter)
         try:
             recorder.start()
         except Exception as error:
             self.recorder = None
-            self.ui["record_status"].value = f"Recording failed: {error}"
-            self.ui["record_status"].color = theme.ERROR
-            self.ui["record_status"].visible = True
+            self._set_record_status(f"Recording failed: {error}", theme.ERROR)
             return
 
         self.recorder = recorder
         suffix = f" · filter: {bpf_filter}" if bpf_filter else ""
-        self.ui["record_status"].value = f"Recording to {path.name}{suffix}"
+        self.ui["record_status"].value = (
+            f"Recording to {path.name} in {folder}{suffix}"
+        )
+        self.ui["record_status"].tooltip = str(folder)
         self.ui["record_status"].color = theme.MUTED
         self.ui["record_status"].visible = True
 
@@ -949,6 +1117,7 @@ class SnifferApplication:
             return
         self.store.clear()
         self.controller.packet_count = 0
+        self.controller.tcp_analyzer.reset()
         self.active_filter = ""
         self.matching_count = 0
         self.ui["filter_field"].value = ""
@@ -967,6 +1136,14 @@ class SnifferApplication:
     # ------------------------------------------------------------------
     # Toolbar navigation: previous / next, find, zoom
     # ------------------------------------------------------------------
+
+    def _on_packet_list_hover(self, e):
+        follow_live = self.ui["follow_live_button"].disabled
+        auto_scroll = follow_live and not bool(e.data)
+        if self.ui["packet_list"].auto_scroll == auto_scroll:
+            return
+        self.ui["packet_list"].auto_scroll = auto_scroll
+        self.page.update()
 
     def _on_packet_list_scroll(self, e):
         self._list_offset = e.pixels
@@ -1106,7 +1283,9 @@ class SnifferApplication:
         if export_format == "csv":
             exporter, records = CSVExporter(), list(self.store.packets)
         else:
-            exporter, records = PCAPExporter(), list(self.store.raw_packets)
+            # PacketInfo, not the bare frames: a pcap has to keep the moment
+            # each packet arrived or Wireshark shows every packet at save time.
+            exporter, records = PCAPExporter(), list(self.store.packets)
         if not file_path.lower().endswith(f".{export_format}"):
             file_path += f".{export_format}"
         name = Path(file_path).name

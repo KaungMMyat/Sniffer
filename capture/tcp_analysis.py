@@ -6,6 +6,8 @@ from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
 from scapy.layers.l2 import Dot1Q
 from scapy.packet import Padding
 
+from capture.tcp_streams import TcpStreamStore
+
 TCP_FLAGS = ((0x100, "NS"), (0x80, "CWR"), (0x40, "ECE"), (0x20, "URG"),
              (0x10, "ACK"), (0x08, "PSH"), (0x04, "RST"), (0x02, "SYN"),
              (0x01, "FIN"))
@@ -14,6 +16,18 @@ TCP_FLAGS = ((0x100, "NS"), (0x80, "CWR"), (0x40, "ECE"), (0x20, "URG"),
 def tcp_payload_length(tcp):
     padding = tcp.payload.getlayer(Padding)
     return max(0, len(tcp.payload) - (len(padding) if padding is not None else 0))
+
+
+def tcp_payload_bytes(tcp):
+    length = tcp_payload_length(tcp)
+    if length <= 0:
+        return b""
+    header_length = int(tcp.dataofs) * 4 if tcp.dataofs is not None else 0
+    original = bytes(getattr(tcp, "original", b""))
+    payload = original[header_length:header_length + length]
+    if len(payload) != length:
+        payload = bytes(tcp.payload)[:length]
+    return payload
 
 
 def tcp_summary(tcp):
@@ -66,17 +80,29 @@ class _Connection:
         default_factory=lambda: (_Direction(), _Direction())
     )
     reset_seen: bool = False
+    record: object | None = None
 
 
 class TCPAnalyzer:
-    def __init__(self, max_streams=10000, idle_timeout=300.0):
+    def __init__(self, max_streams=10000, idle_timeout=300.0,
+                 max_stream_records=512, max_stream_payload_bytes=65536,
+                 max_stream_total_bytes=2_000_000):
         self.max_streams = max_streams
         self.idle_timeout = idle_timeout
+        self.streams = TcpStreamStore(
+            max_records=max_stream_records,
+            max_stream_bytes=max_stream_payload_bytes,
+            max_total_bytes=max_stream_total_bytes,
+        )
         self.reset()
 
     def reset(self):
         self._connections = OrderedDict()
         self._stream_number = 0
+        self.streams.reset()
+
+    def tcp_stream(self, stream_id):
+        return self.streams.get(stream_id) if stream_id is not None else None
 
     def analyze(self, info, packet):
         tcp = packet.getlayer(TCP)
@@ -124,10 +150,12 @@ class TCPAnalyzer:
                     break
                 self._connections.popitem(last=False)
             connection = _Connection(self._stream_number, now)
+            connection.record = self.streams.new(connection.stream, ordered, now)
             self._stream_number += 1
         connection.last_seen = max(connection.last_seen, now)
         self._connections[key] = connection
         info.tcp_stream = connection.stream
+        record = connection.record
         side, peer = connection.directions[index], connection.directions[1 - index]
 
         captured_network_length = len(network)
@@ -148,6 +176,8 @@ class TCPAnalyzer:
         ack_number = _unwrap(int(tcp.ack), peer.next_seq) if ack else None
         consumed = length + int(syn) + int(fin)
         end = seq + consumed
+        if record is not None:
+            record.observe(index, syn, fin, rst, ack, info.number, now, bool(length))
         labels, notes = [], []
 
         def mark(label, explanation):
@@ -220,6 +250,12 @@ class TCPAnalyzer:
         side.fin = side.fin or fin
         side.window = int(tcp.window)
         connection.reset_seen = connection.reset_seen or rst
+        if length and record is not None:
+            payload = tcp_payload_bytes(tcp)
+            if payload:
+                self.streams.add_payload(
+                    record, index, seq + int(syn), payload, info.number, now
+                )
         info.tcp_analysis = tuple(notes)
         if labels:
             info.info = " ".join(labels) + " " + info.info

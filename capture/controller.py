@@ -1,3 +1,5 @@
+import itertools
+
 from capture.parser import parse_packet
 from capture.sniffer import PacketSniffer
 from capture.tcp_analysis import TCPAnalyzer
@@ -52,14 +54,38 @@ class CaptureController:
             return self.sniffer.stats()
         return None
 
+    def bad_frames(self):
+        """Frames the app could not interpret during the current capture."""
+        return self.sniffer.bad_frames if self.sniffer else 0
+
+    def tcp_stream(self, stream_id):
+        """Return retained payload reassembly for an analyzed TCP stream."""
+        return self.tcp_analyzer.tcp_stream(stream_id)
+
+    # -------------------------------------------------------
+
+    @property
+    def packet_count(self):
+        """How many frames have arrived, used as the next packet number."""
+        return self._packet_count
+
+    @packet_count.setter
+    def packet_count(self, value):
+        # Set when a file replaces the live stream: numbering has to continue
+        # from the file's last packet, not from wherever capture left off.
+        self._packet_count = value
+        self._numbers = itertools.count(value + 1)
+
     # -------------------------------------------------------
 
     def packet_received(self, packet):
 
-        self.packet_count += 1
+        # next() on a count() is atomic, so numbers stay unique even though
+        # the capture thread and the UI both touch this counter.
+        self._packet_count = next(self._numbers)
 
         packet_info = parse_packet(
-            packet, self.packet_count, analyzer=self.tcp_analyzer
+            packet, self._packet_count, analyzer=self.tcp_analyzer
         )
 
         self.packet_callback(packet_info, packet)

@@ -26,26 +26,77 @@ def _node_control(node):
     )
 
 
-def render_packet_details(details, packet_info):
+def _format_endpoint(address, port):
+    address = address or "unknown"
+    return f"{address}:{port}" if port else address
+
+
+def render_packet_details(details, packet_info, stream_summary=None,
+                          follow_enabled=False):
     if packet_info is None:
         details["title"].value = "No packet selected"
+        details["subtitle"].value = ""
         details["empty"].visible = True
         details["content"].visible = False
         details["content"].controls = []
         details["sections"] = []
+        details["stream_text"].value = ""
+        details["stream_status"].visible = False
+        details["follow"].disabled = True
         return
     sections = decode_packet_details(packet_info)
     protocol = getattr(packet_info, "app_protocol", "") or getattr(packet_info, "protocol", "")
-    details["title"].value = plain_text(f"Selected packet #{packet_info.number} · {protocol}")
+    details["title"].value = plain_text(f"Packet #{packet_info.number} · {protocol}")
+    details["subtitle"].value = plain_text(
+        f"{getattr(packet_info, 'time', '')} · "
+        f"{_format_endpoint(packet_info.source, packet_info.src_port)} → "
+        f"{_format_endpoint(packet_info.destination, packet_info.dst_port)} · "
+        f"{packet_info.length:,} bytes"
+    )
     details["empty"].visible = False
     details["content"].visible = True
     details["content"].controls = [_node_control(section) for section in sections]
     details["sections"] = sections
 
+    if stream_summary is None:
+        stream = getattr(packet_info, "tcp_stream", None)
+        if stream is not None:
+            stream_summary = f"TCP stream {stream} · reassembly state unavailable"
+    if stream_summary:
+        details["stream_text"].value = plain_text(stream_summary)
+        details["stream_status"].visible = True
+    else:
+        details["stream_text"].value = ""
+        details["stream_status"].visible = False
+    details["follow"].disabled = not follow_enabled
+
 
 def create_packet_details():
     title = ft.Text("No packet selected", size=14, weight=ft.FontWeight.W_600,
                     color=theme.TEXT, selectable=True)
+    subtitle = ft.Text("", size=11, color=theme.MUTED, selectable=True,
+                       no_wrap=False)
+    follow = ft.TextButton(
+        "Follow TCP stream",
+        icon=ft.Icons.PLAY_ARROW_ROUNDED,
+        disabled=True,
+        tooltip="Reassemble and inspect the selected TCP stream",
+        style=ft.ButtonStyle(
+            padding=ft.Padding.symmetric(horizontal=8),
+            shape=ft.RoundedRectangleBorder(radius=6),
+        ),
+    )
+    stream_text = ft.Text("", size=11, color=theme.TEXT, selectable=True,
+                          no_wrap=False)
+    stream_status = ft.Container(
+        visible=False,
+        bgcolor=ft.Colors.with_opacity(0.08, theme.ACCENT),
+        border=ft.Border(left=ft.BorderSide(3, theme.ACCENT),
+                         bottom=ft.BorderSide(1, theme.BORDER)),
+        border_radius=4,
+        padding=ft.Padding(8, 5, 8, 5),
+        content=stream_text,
+    )
     empty = ft.Text("Select a row above to inspect its details.",
                     size=12, color=theme.MUTED)
     content = ft.Column(
@@ -70,11 +121,26 @@ def create_packet_details():
             offset=ft.Offset(0, 5),
         ),
         content=ft.Column(
-            spacing=8,
+            spacing=7,
             expand=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            controls=[title, empty, content],
+            controls=[
+                ft.Row(
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                    controls=[
+                        ft.Column(expand=True, spacing=1,
+                                  controls=[title, subtitle]),
+                        follow,
+                    ],
+                ),
+                stream_status,
+                empty,
+                content,
+            ],
         ),
     )
-    return {"view": view, "title": title, "empty": empty,
+    return {"view": view, "title": title, "subtitle": subtitle,
+            "follow": follow, "stream_status": stream_status,
+            "stream_text": stream_text, "empty": empty,
             "content": content, "sections": []}

@@ -6,9 +6,19 @@ from unittest.mock import Mock, patch
 
 import flet as ft
 
-from core.application import SnifferApplication
+from core.application import (
+    MAX_ALERTS_PER_FLUSH,
+    MAX_DISPLAY_PACKETS,
+    MAX_PACKETS_PER_FLUSH,
+    SnifferApplication,
+)
+from core.packet_store import PacketStore
 from models.packet_info import PacketInfo
+from security.alert import SecurityAlert, Severity
 from ui import theme
+from ui.alert_panel import severity_color
+from ui.evidence_panel import create_evidence_dialog
+from ui.main_view import create_main_view
 from ui.packet_table import (
     BASE_ROW_HEIGHT,
     ZOOM_LEVELS,
@@ -40,6 +50,31 @@ def interfaces(count):
     ]
 
 
+def offline_application():
+    app = SnifferApplication.__new__(SnifferApplication)
+    app.page = Mock()
+    app.controller = Mock()
+    app.controller.is_running = True
+    app.controller.stats.return_value = None
+    app.store = PacketStore()
+    app.selected_interface = "offline-0"
+    app.active_filter = ""
+    app.matching_count = 0
+    app.selected_packet_number = None
+    app.selected_packet = None
+    app.zoom = 1.0
+    app._loaded_filename = None
+    app._stopping = app._loading = app._saving = False
+    app.recorder = None
+    app.ui = create_main_view(interfaces(1), "offline-0", Mock(), Mock())
+    return app
+
+
+def submit_packets(store, count, start=1):
+    for number in range(start, start + count):
+        store.submit_packet(packet_info(number=number), b"")
+
+
 class ProtocolThemeTests(unittest.TestCase):
     def test_common_protocols_have_distinct_row_tints(self):
         protocols = ("TCP", "UDP", "DNS", "ICMP", "ARP", "HTTP", "TLS")
@@ -60,8 +95,8 @@ class ProtocolThemeTests(unittest.TestCase):
             with self.subTest(protocol=protocol):
                 normal = theme.protocol_row_background(protocol)
                 hovered = theme.protocol_row_background(protocol, hovered=True)
-                self.assertEqual(normal, ft.Colors.with_opacity(0.20, color))
-                self.assertEqual(hovered, ft.Colors.with_opacity(0.30, color))
+                self.assertEqual(normal, ft.Colors.with_opacity(0.32, color))
+                self.assertEqual(hovered, ft.Colors.with_opacity(0.46, color))
                 self.assertNotEqual(normal, hovered)
                 self.assertNotEqual(normal, color)
 
@@ -114,6 +149,9 @@ class PacketRowLayoutTests(unittest.TestCase):
         self.assertIsInstance(row.content.content, ft.Row)
         self.assertEqual(len(row.content.content.controls), 7)
         self.assertEqual(row.border.left.color, theme.protocol_style("TCP")[0])
+        for side in ("top", "right", "bottom"):
+            self.assertEqual(getattr(row.border, side).color, theme.BORDER)
+            self.assertEqual(getattr(row.border, side).width, 1)
         self.assertNotEqual(row.bgcolor, row.data["badge"].bgcolor)
 
     def test_hover_and_selection_priority_and_restoration(self):
@@ -131,12 +169,16 @@ class PacketRowLayoutTests(unittest.TestCase):
                     set_packet_row_selected(row, True)
                     self.assertEqual(row.bgcolor, theme.ACCENT_SOFT)
                     self.assertEqual(row.border.left.color, theme.ACCENT)
+                    for side in ("top", "right", "bottom"):
+                        self.assertEqual(getattr(row.border, side).color, theme.ACCENT)
                     for hovering in (False, True):
                         row.on_hover(SimpleNamespace(data=hovering))
                         self.assertEqual(row.bgcolor, theme.ACCENT_SOFT)
                     set_packet_row_selected(row, False)
                     self.assertEqual(row.bgcolor, hovered)
                     self.assertEqual(row.border.left.color, theme.protocol_style(protocol)[0])
+                    for side in ("top", "right", "bottom"):
+                        self.assertEqual(getattr(row.border, side).color, theme.BORDER)
                     row.on_hover(SimpleNamespace(data=False))
                     self.assertFalse(row.data["hovered"])
                     self.assertEqual(row.bgcolor, normal)
@@ -147,6 +189,8 @@ class PacketRowLayoutTests(unittest.TestCase):
         self.assertTrue(row.data["selected"])
         self.assertEqual(row.bgcolor, theme.ACCENT_SOFT)
         self.assertEqual(row.border.left.color, theme.ACCENT)
+        for side in ("top", "right", "bottom"):
+            self.assertEqual(getattr(row.border, side).color, theme.ACCENT)
         set_packet_row_selected(row, False)
         self.assertEqual(row.bgcolor, theme.protocol_row_background("HTTP"))
 
@@ -196,6 +240,9 @@ class PacketRowLayoutTests(unittest.TestCase):
                     self.assertEqual(
                         row.border.left.color, theme.ACCENT if selected else badge.bgcolor
                     )
+                    expected_outline = theme.ACCENT if selected else theme.BORDER
+                    for side in ("top", "right", "bottom"):
+                        self.assertEqual(getattr(row.border, side).color, expected_outline)
                     row.on_tap_down(None)
                     clicked.assert_called_once_with(new)
                     self.assertIs(clicked.call_args.args[0], new)
@@ -335,6 +382,282 @@ class ApplicationLayoutTests(unittest.TestCase):
         self.assertTrue(app.ui["start_button"].disabled)
         self.assertFalse(app.ui["setup_open_button"].disabled)
         self.assertFalse(app.ui["open_button"].disabled)
+
+
+    def test_selected_tcp_stream_enables_and_opens_follow_dialog(self):
+        app = offline_application()
+        record = SimpleNamespace(
+            summary_text=lambda: "TCP stream 5 · 10 bytes retained",
+            truncated=False,
+        )
+        app.controller.tcp_stream.return_value = record
+        packet = packet_info(tcp_stream=5, app_protocol="HTTP")
+        app.store.packets.extend([
+            packet,
+            packet_info(number=2, tcp_stream=5, src_port=80, dst_port=40000),
+            packet_info(number=3, tcp_stream=7),
+            packet_info(number=4),
+        ])
+        dialog = ft.AlertDialog()
+        with patch("core.application.create_stream_dialog", return_value=dialog) as build:
+            app._show_packet_details(packet)
+            self.assertIs(app.selected_packet, packet)
+            self.assertFalse(app.ui["packet_details"]["follow"].disabled)
+            self.assertIn("TCP stream 5 · 10 bytes retained",
+                          app.ui["packet_details"]["stream_text"].value)
+
+            app._follow_selected_stream()
+
+        args, kwargs = build.call_args
+        self.assertEqual(args, (record, app.page.pop_dialog))
+        self.assertEqual(kwargs["packets"], app.store.packets[:2])
+        app.page.show_dialog.assert_called_once_with(dialog)
+
+        app.page.pop_dialog.reset_mock()
+        kwargs["on_select"](app.store.packets[1])
+        app.page.pop_dialog.assert_called_once()
+        self.assertIs(app.selected_packet, app.store.packets[1])
+
+    def test_expired_tcp_stream_disables_follow_without_opening_dialog(self):
+        app = offline_application()
+        app.controller.tcp_stream.return_value = None
+        app._show_packet_details(packet_info(tcp_stream=6))
+        self.assertTrue(app.ui["packet_details"]["follow"].disabled)
+        self.assertIn("expired", app.ui["packet_details"]["stream_text"].value)
+
+        app._follow_selected_stream()
+
+        app.page.show_dialog.assert_called_once()
+        self.assertIn(
+            "Stream not available",
+            app.page.show_dialog.call_args.args[0].title.value,
+        )
+
+
+class EvidenceDialogTests(unittest.TestCase):
+    def entries(self):
+        flood = SecurityAlert(
+            "ICMP flood", Severity.HIGH, "192.0.2.5",
+            "Burst of ICMP echo requests",
+        )
+        scan = SecurityAlert(
+            "Port scan", Severity.MEDIUM, "198.51.100.9",
+            "Sequential port probes",
+        )
+        ping = packet_info(
+            number=11, source="192.0.2.5", destination="192.0.2.1",
+            protocol="ICMP", info="Echo request",
+        )
+        probe = packet_info(
+            number=12, source="198.51.100.9", destination="192.0.2.1",
+            protocol="TCP", dst_port="22", info="SYN probe",
+        )
+        return [(flood, ping), (scan, probe)]
+
+    def sections(self, dialog):
+        return dialog.content.content.controls
+
+    def toolbar(self, dialog):
+        return self.sections(dialog)[1].content.controls
+
+    def rows(self, dialog):
+        return self.sections(dialog)[2].controls[1].controls
+
+    def test_dialog_lists_every_detected_packet(self):
+        dialog = create_evidence_dialog(self.entries(), Mock(), Mock())
+        self.assertEqual(len(self.rows(dialog)), 2)
+        status = self.sections(dialog)[3].content.controls[0].content
+        self.assertIn("2 of 2 detected packets shown", status.value)
+
+    def test_severity_chips_summarise_the_detected_packets(self):
+        dialog = create_evidence_dialog(self.entries(), Mock(), Mock())
+        chips = self.sections(dialog)[0].content.controls
+        labels = " ".join(
+            chip.content.controls[-1].value for chip in chips)
+        self.assertIn("1 high packet", labels)
+        self.assertIn("1 medium packet", labels)
+        self.assertIn("2 total", labels)
+
+    def test_severity_filter_keeps_only_matching_rows(self):
+        dialog = create_evidence_dialog(self.entries(), Mock(), Mock())
+        severity, _, _ = self.toolbar(dialog)
+
+        severity.on_change(SimpleNamespace(
+            control=SimpleNamespace(value="High")))
+
+        rows = self.rows(dialog)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].content.controls[2].content.value, "High")
+
+    def test_detector_and_search_filters_combine(self):
+        dialog = create_evidence_dialog(self.entries(), Mock(), Mock())
+        _, detector, search = self.toolbar(dialog)
+
+        detector.on_change(SimpleNamespace(
+            control=SimpleNamespace(value="Port scan")))
+        self.assertEqual(len(self.rows(dialog)), 1)
+
+        search.on_change(SimpleNamespace(
+            control=SimpleNamespace(value="192.0.2.5")))
+        self.assertEqual(len(self.rows(dialog)), 0)
+
+    def test_rows_are_bordered_and_select_their_packet(self):
+        selected = Mock()
+        entries = self.entries()
+        dialog = create_evidence_dialog(entries, selected, Mock())
+        row = self.rows(dialog)[0]
+        self.assertEqual(row.border.top.color, theme.BORDER)
+        self.assertEqual(row.border.left.color, severity_color(Severity.HIGH))
+
+        row.on_click(None)
+
+        selected.assert_called_once_with(entries[0][1])
+
+
+class PacketListInteractionTests(unittest.TestCase):
+    def test_hover_pauses_follow_live_and_resumes_on_exit(self):
+        app = offline_application()
+        self.assertTrue(app.ui["packet_list"].auto_scroll)
+
+        app._on_packet_list_hover(SimpleNamespace(data=True))
+
+        self.assertFalse(app.ui["packet_list"].auto_scroll)
+        app.page.update.assert_called_once_with()
+
+        app._on_packet_list_hover(SimpleNamespace(data=False))
+
+        self.assertTrue(app.ui["packet_list"].auto_scroll)
+        self.assertEqual(app.page.update.call_count, 2)
+
+    def test_hover_does_not_resume_after_live_follow_is_disabled(self):
+        app = offline_application()
+        app.ui["follow_live_button"].disabled = False
+        app.ui["packet_list"].auto_scroll = False
+
+        app._on_packet_list_hover(SimpleNamespace(data=True))
+        app._on_packet_list_hover(SimpleNamespace(data=False))
+
+        self.assertFalse(app.ui["packet_list"].auto_scroll)
+        app.page.update.assert_not_called()
+
+
+class PacketStoreTests(unittest.TestCase):
+    def test_packet_drain_is_bounded_and_preserves_fifo(self):
+        store = PacketStore()
+        packets = [packet_info(number=number) for number in range(5)]
+        for packet in packets:
+            store.submit_packet(packet, b"")
+
+        self.assertEqual(
+            list(store.drain_packets(2)),
+            [(packets[0], b""), (packets[1], b"")],
+        )
+        self.assertEqual(store.pending_count, 3)
+        self.assertEqual(
+            list(store.drain_packets(2)),
+            [(packets[2], b""), (packets[3], b"")],
+        )
+        self.assertEqual(list(store.drain_packets(2)), [(packets[4], b"")])
+        self.assertEqual(list(store.drain_packets(2)), [])
+
+    def test_alert_drain_is_bounded_and_preserves_fifo(self):
+        store = PacketStore()
+        alerts = [object() for _ in range(5)]
+        for alert in alerts:
+            store.submit_alert(alert)
+
+        self.assertEqual(list(store.drain_alerts(2)), alerts[:2])
+        self.assertEqual(list(store.drain_alerts(2)), alerts[2:4])
+        self.assertEqual(list(store.drain_alerts(2)), alerts[4:])
+        self.assertFalse(store.has_pending)
+
+
+class CaptureResponsivenessTests(unittest.TestCase):
+    def test_flush_leaves_backlog_for_the_next_repaint(self):
+        app = offline_application()
+        total = MAX_PACKETS_PER_FLUSH * 2 + 7
+        submit_packets(app.store, total)
+
+        app._process_pending()
+
+        self.assertEqual(len(app.store.packets), MAX_PACKETS_PER_FLUSH)
+        self.assertEqual(app.store.pending_count, total - MAX_PACKETS_PER_FLUSH)
+        self.assertEqual(app.matching_count, MAX_PACKETS_PER_FLUSH)
+        app.page.update.assert_called_once_with()
+
+        app._process_pending()
+        app._process_pending()
+
+        self.assertEqual(len(app.store.packets), total)
+        self.assertEqual(app.store.pending_count, 0)
+        self.assertEqual(app.matching_count, total)
+        self.assertEqual(app.page.update.call_count, 3)
+
+    def test_flush_returns_while_packets_keep_arriving(self):
+        app = offline_application()
+        initial_count = MAX_PACKETS_PER_FLUSH + 1
+        submit_packets(app.store, initial_count)
+        processed = 0
+        next_number = initial_count + 1
+
+        def matches_and_arrives(_packet, _filter):
+            nonlocal processed, next_number
+            processed += 1
+            if processed > MAX_PACKETS_PER_FLUSH:
+                raise AssertionError("UI flush did not respect its packet budget")
+            app.store.submit_packet(packet_info(number=next_number), b"")
+            next_number += 1
+            return True
+
+        with patch(
+            "core.application.matches_filter", side_effect=matches_and_arrives
+        ):
+            app._process_pending()
+
+        self.assertEqual(processed, MAX_PACKETS_PER_FLUSH)
+        self.assertEqual(len(app.store.packets), MAX_PACKETS_PER_FLUSH)
+        self.assertEqual(app.store.pending_count, initial_count)
+        app.page.update.assert_called_once_with()
+
+    def test_alert_backlog_is_also_bounded(self):
+        app = offline_application()
+        alert_count = MAX_ALERTS_PER_FLUSH * 3
+        for _ in range(alert_count):
+            app.store.submit_alert(object())
+
+        with patch.object(app, "_render_alert") as render_alert:
+            app._process_pending()
+
+        self.assertEqual(render_alert.call_count, MAX_ALERTS_PER_FLUSH)
+        self.assertEqual(
+            len(list(app.store.drain_alerts(alert_count))),
+            alert_count - MAX_ALERTS_PER_FLUSH,
+        )
+        app.page.update.assert_called_once_with()
+
+
+class CaptureStopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_catches_up_queued_packets_in_bounded_batches(self):
+        app = offline_application()
+        total = MAX_PACKETS_PER_FLUSH * 2 + 1
+        submit_packets(app.store, total)
+        app.controller.stop.side_effect = lambda: setattr(
+            app.controller, "is_running", False
+        )
+
+        with patch.object(
+            app, "_process_pending", wraps=app._process_pending
+        ) as flush:
+            await app.stop_capture()
+
+        self.assertEqual(flush.call_count, 3)
+        self.assertEqual(len(app.store.packets), total)
+        self.assertEqual(app.store.pending_count, 0)
+        self.assertFalse(app._stopping)
+        self.assertEqual(
+            [row.data["number"] for row in app.ui["packet_list"].controls],
+            list(range(total - MAX_DISPLAY_PACKETS + 1, total + 1)),
+        )
 
 
 if __name__ == "__main__":

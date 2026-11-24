@@ -19,11 +19,28 @@ _ICMP_LABELS = {
 }
 
 
+def _clock_time(seconds):
+    """Return a HH:MM:SS label for an epoch value that may be nonsense.
+
+    Capture files can carry timestamps far outside what a local clock can
+    represent, and Windows raises on those. A bad timestamp is a display
+    problem, not a reason to throw the frame away.
+    """
+    try:
+        return datetime.fromtimestamp(seconds).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "--:--:--"
+
+
 def parse_packet(packet, number, timestamp=None, analyzer=None):
 
-    captured_at = timestamp if timestamp is not None else float(
-        getattr(packet, "time", time.time())
-    )
+    try:
+        captured_at = float(
+            timestamp if timestamp is not None
+            else getattr(packet, "time", time.time())
+        )
+    except (TypeError, ValueError, OverflowError):
+        captured_at = time.time()
     frame = getattr(packet, "original", b"") or bytes(packet)
 
     source = ""
@@ -129,7 +146,7 @@ def parse_packet(packet, number, timestamp=None, analyzer=None):
 
     result = PacketInfo(
         number=number,
-        time=datetime.fromtimestamp(captured_at).strftime("%H:%M:%S"),
+        time=_clock_time(captured_at),
         timestamp=captured_at,
         source=source,
         destination=destination,

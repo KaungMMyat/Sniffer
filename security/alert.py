@@ -7,6 +7,9 @@ from models.packet_info import PacketInfo
 
 # How many triggering packets an alert keeps for the evidence panel.
 MAX_EVIDENCE_PACKETS = 200
+# How many alerts the engine keeps. Each one holds evidence packets, so an
+# unbounded list on a flooded link keeps memory growing for the whole session.
+MAX_RETAINED_ALERTS = 200
 
 
 class Severity(Enum):

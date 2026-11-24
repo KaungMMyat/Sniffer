@@ -7,7 +7,8 @@ from ui import theme
 from ui.panel import create_panel
 
 
-def create_start_page(interfaces, selected_interface, on_select_interface):
+def create_start_page(interfaces, selected_interface, on_select_interface,
+                      reason=None, notice=None):
     interface_rows = [
         create_interface_row(
             interface,
@@ -26,8 +27,9 @@ def create_start_page(interfaces, selected_interface, on_select_interface):
         interface_list = ft.Container(
             padding=ft.Padding.symmetric(horizontal=4, vertical=8),
             content=ft.Text(
-                "No capture interface found. Install Npcap, check your "
-                "network adapter, then restart the app.",
+                reason
+                or "No capture interface found. Install Npcap, check your "
+                   "network adapter, then restart the app.",
                 size=11,
                 color=theme.ERROR,
             ),
@@ -77,6 +79,12 @@ def create_start_page(interfaces, selected_interface, on_select_interface):
             "Select an interface, then start capturing live traffic.",
         ),
         interface_list,
+        ft.Text(
+            notice or "",
+            size=10,
+            color=theme.MUTED,
+            visible=bool(notice),
+        ),
         ft.Row(
             spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.START,
@@ -95,7 +103,8 @@ def create_start_page(interfaces, selected_interface, on_select_interface):
                 ft.Column(spacing=2, controls=[
                     record_checkbox,
                     ft.Text(
-                        "Saves a copy of the capture to captures/.",
+                        "Saves a full-quality copy of the traffic to a .pcap "
+                        "file in sniffX's own captures folder.",
                         size=10,
                         color=theme.MUTED,
                     ),

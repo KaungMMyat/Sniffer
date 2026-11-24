@@ -18,13 +18,16 @@ def create_main_view(
     stop_capture,
     toggle_theme=None,
     select_interface=None,
+    no_interface_reason=None,
+    admin_notice=None,
 ):
     # ------------------------------------------------------------------
     # Page 1: start page (interface list + open capture file)
     # ------------------------------------------------------------------
 
     start = create_start_page(
-        interfaces, selected_interface, select_interface
+        interfaces, selected_interface, select_interface,
+        no_interface_reason, admin_notice,
     )
     # The start page has no toolbar, so it carries its own theme switch;
     # the application keeps both switches in step.
@@ -246,6 +249,7 @@ def create_main_view(
         ),
     )
     packet_list.visible = False
+    packet_list_wrapper = ft.Container(expand=True, content=packet_list)
 
     packet_panel = create_panel(
         ft.Column(expand=True, spacing=6, controls=[
@@ -264,7 +268,7 @@ def create_main_view(
                 content=ft.Column(expand=True, spacing=0, controls=[
                     packet_header,
                     ft.Column(expand=True, spacing=0, controls=[
-                        packet_list, empty_state,
+                        packet_list_wrapper, empty_state,
                     ]),
                 ]),
             ),
@@ -327,6 +331,7 @@ def create_main_view(
         "filter_applied": filter_applied,
         "packet_capture": packet_capture,
         "packet_list": packet_list,
+        "packet_list_wrapper": packet_list_wrapper,
         "empty_state": empty_state,
         "empty_title": empty_title,
         "empty_description": empty_description,

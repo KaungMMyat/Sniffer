@@ -86,4 +86,4 @@ def protocol_row_background(protocol, hovered=False):
     if color is None:
         return ROW_HOVER if hovered else SURFACE
     # Translucent tints blend with the table surface in either theme.
-    return ft.Colors.with_opacity(0.30 if hovered else 0.20, color)
+    return ft.Colors.with_opacity(0.46 if hovered else 0.32, color)

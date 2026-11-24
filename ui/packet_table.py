@@ -185,17 +185,19 @@ def set_packet_row_selected(row, selected):
 
 def _paint_row(row):
     selected = row.data["selected"]
+    accent = theme.ACCENT if selected else row.data["protocol_color"]
     row.bgcolor = (
         theme.ACCENT_SOFT if selected else
         theme.protocol_row_background(
             row.data["packet"].display_protocol, row.data["hovered"]
         )
     )
+    outline = accent if selected else theme.BORDER
     row.border = ft.Border(
-        left=ft.BorderSide(
-            _ROW_BORDER, theme.ACCENT if selected else row.data["protocol_color"]
-        ),
-        bottom=ft.BorderSide(1, theme.BORDER),
+        left=ft.BorderSide(_ROW_BORDER, accent),
+        top=ft.BorderSide(1, outline),
+        right=ft.BorderSide(1, outline),
+        bottom=ft.BorderSide(1, outline),
     )
 
 
