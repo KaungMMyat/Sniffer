@@ -41,8 +41,18 @@ def is_admin() -> bool:
 
 
 def is_protected(address: str) -> bool:
-    """Refuse to block addresses this computer needs to stay online."""
-    return address.strip() in protected_ips()
+    """Refuse to block addresses this computer needs to stay online.
+
+    Both sides are canonicalised first: ``protected_ips`` holds the forms
+    Windows reports, while an alert carries whatever the dissector produced,
+    and ``0:0:0:0:0:0:0:1`` is the loopback address just as much as ``::1``.
+    Text that is not an address was never blockable, so it is not protected.
+    """
+    try:
+        canonical = str(ipaddress.ip_address((address or "").strip()))
+    except ValueError:
+        return False
+    return canonical in protected_ips()
 
 
 # The route table, hostname and DNS servers are read at most this often. The
@@ -87,7 +97,7 @@ def _protected_ips() -> set:
         pass
 
     addresses.update(_dns_servers())
-    return {address for address in addresses if is_valid_ip(address)}
+    return {_normalised(address) for address in addresses if is_valid_ip(address)}
 
 
 def _dns_servers() -> set:

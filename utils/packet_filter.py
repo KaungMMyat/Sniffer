@@ -41,6 +41,13 @@ def matches_filter(packet_info, filter_text):
     if application in _APPLICATION_KEYWORDS:
         return packet_info.app_protocol.lower() == application
 
+    # A bare number names a port, which is how the filter box advertises 443.
+    # Comparing it as text made "443" hit port 4430 and "1" hit nearly every
+    # address; searching text is what the Find bar is for.
+    if filter_text.isdigit():
+        port = str(int(filter_text))
+        return port in (packet_info.src_port, packet_info.dst_port)
+
     if filter_text in packet_info.source.lower():
         return True
 

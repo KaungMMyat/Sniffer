@@ -75,15 +75,17 @@ def detect_application(packet, transport, src_port, dst_port):
 
     source = _port(src_port)
     destination = _port(dst_port)
-    payload = _payload(packet)
 
-    if packet.haslayer(DHCP) or _uses_port(transport, (67, 68), source, destination):
+    # Ports first: haslayer() walks the whole layer chain for every protocol
+    # asked about, and both halves of these tests answer the same question.
+    if _uses_port(transport, (67, 68), source, destination) or packet.haslayer(DHCP):
         return "DHCP", _dhcp_info(packet)
 
-    if packet.haslayer(DNS) or _uses_port(transport, (53,), source, destination):
+    if _uses_port(transport, (53,), source, destination) or packet.haslayer(DNS):
         return "DNS", _dns_info(packet)
 
     if transport == "TCP":
+        payload = _payload(packet)
         if payload.startswith(b"SSH-") or _uses_port(transport, (22,), source, destination):
             return "SSH", _ssh_info(payload)
         if _looks_http(payload) or _uses_port(
@@ -302,18 +304,29 @@ def _dhcp_info(packet):
 
 
 def _dns_info(packet):
+    """Summarise a DNS frame without letting a damaged one raise.
+
+    Windows mDNS and LLMNR traffic regularly trips Scapy's decompression
+    guard, which stops dissecting mid-message and leaves ``qd`` holding a
+    partly parsed packet with no ``qtype`` field. Anything read before that
+    point is still worth showing, so the summary grows a piece at a time.
+    """
     if not packet.haslayer(DNS):
         return "DNS"
+
     dns = packet[DNS]
-    label = "Standard query response" if dns.qr else "Standard query"
-    summary = f"{label} 0x{dns.id:04x}"
-    if dns.qd:
-        question = dns.qd[0]
-        kind = question.get_field("qtype").i2repr(question, question.qtype)
-        name = question.qname.decode("utf-8", errors="replace").rstrip(".")
-        summary += f" {kind} {name}"
-    if dns.qr:
-        summary += f" · {len(dns.an)} answer(s)"
-        if dns.rcode:
-            summary += f" · {dns.get_field('rcode').i2repr(dns, dns.rcode)}"
+    summary = "Standard query response" if dns.qr else "Standard query"
+    try:
+        summary += f" 0x{dns.id:04x}"
+        if dns.qd:
+            question = dns.qd[0]
+            kind = question.get_field("qtype").i2repr(question, question.qtype)
+            name = question.qname.decode("utf-8", errors="replace").rstrip(".")
+            summary += f" {kind} {name}"
+        if dns.qr:
+            summary += f" · {len(dns.an)} answer(s)"
+            if dns.rcode:
+                summary += f" · {dns.get_field('rcode').i2repr(dns, dns.rcode)}"
+    except Exception:
+        pass
     return summary

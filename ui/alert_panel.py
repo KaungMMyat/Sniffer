@@ -6,7 +6,7 @@ from ui import theme
 # Background colour per severity. Foreground stays white for contrast in both
 # the light and dark themes.
 _SEVERITY_COLORS = {
-    Severity.LOW: "#165AA8",
+    Severity.LOW: theme.ACCENT,
     Severity.MEDIUM: "#B26A00",
     Severity.HIGH: theme.ERROR,
     Severity.CRITICAL: "#8E1F2B",

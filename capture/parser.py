@@ -1,3 +1,4 @@
+import math
 import time
 from datetime import datetime
 
@@ -7,7 +8,11 @@ from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
 
 from capture.protocols import detect_application
-from capture.tcp_analysis import tcp_payload_length, tcp_summary
+from capture.tcp_analysis import (
+    tcp_payload_length,
+    tcp_summary,
+    udp_payload_length,
+)
 from models.packet_info import PacketInfo
 
 _ICMP_LABELS = {
@@ -19,6 +24,11 @@ _ICMP_LABELS = {
 }
 
 
+# strftime costs about as much as assembling the rest of a PacketInfo, and a
+# busy link puts thousands of frames inside the same wall-clock second.
+_second_labels = {}
+
+
 def _clock_time(seconds):
     """Return a HH:MM:SS label for an epoch value that may be nonsense.
 
@@ -27,9 +37,22 @@ def _clock_time(seconds):
     problem, not a reason to throw the frame away.
     """
     try:
-        return datetime.fromtimestamp(seconds).strftime("%H:%M:%S")
-    except (OSError, OverflowError, ValueError):
+        # floor, not int: strftime rounds an epoch down to its second, and
+        # pre-1970 timestamps sit below a negative value, not above it.
+        key = math.floor(seconds)
+    except (TypeError, ValueError, OverflowError):
         return "--:--:--"
+    label = _second_labels.get(key)
+    if label is not None:
+        return label
+    try:
+        label = datetime.fromtimestamp(key).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        label = "--:--:--"
+    if len(_second_labels) > 4096:
+        _second_labels.clear()
+    _second_labels[key] = label
+    return label
 
 
 def parse_packet(packet, number, timestamp=None, analyzer=None):
@@ -52,50 +75,54 @@ def parse_packet(packet, number, timestamp=None, analyzer=None):
     src_port = ""
     dst_port = ""
     tcp_flags = ""
+    tcp = None
+    payload_length = 0
     icmp_type = -1
 
     protocol = packet.lastlayer().name
     app_protocol = ""
     info = ""
 
+    # One lookup per layer, then read the fields off the object. haslayer()
+    # followed by packet[] walks the chain twice for every protocol asked
+    # about, which used to cost more than Scapy's own dissection.
+    ether = packet.getlayer(Ether)
+    ip = packet.getlayer(IP)
+    ipv6 = arp = None
+    if ip is None:
+        ipv6 = packet.getlayer(IPv6)
+        if ipv6 is None:
+            arp = packet.getlayer(ARP)
+
     # -------------------------
     # Ethernet Layer
     # -------------------------
 
-    if packet.haslayer(Ether):
-        mac_source = packet[Ether].src
-        mac_destination = packet[Ether].dst
+    if ether is not None:
+        mac_source = ether.src
+        mac_destination = ether.dst
 
     # -------------------------
-    # IPv4 Layer
+    # IPv4 / IPv6 / ARP
     # -------------------------
 
-    if packet.haslayer(IP):
-        source = packet[IP].src
-        destination = packet[IP].dst
+    if ip is not None:
+        source = ip.src
+        destination = ip.dst
 
         protocol = "IPv4"
 
-    # -------------------------
-    # IPv6 Layer
-    # -------------------------
-
-    elif packet.haslayer(IPv6):
-        source = packet[IPv6].src
-        destination = packet[IPv6].dst
+    elif ipv6 is not None:
+        source = ipv6.src
+        destination = ipv6.dst
 
         protocol = "IPv6"
 
-    # -------------------------
-    # ARP
-    # -------------------------
-
-    elif packet.haslayer(ARP):
-        source = packet[ARP].psrc
-        destination = packet[ARP].pdst
+    elif arp is not None:
+        source = arp.psrc
+        destination = arp.pdst
 
         protocol = "ARP"
-        arp = packet[ARP]
         info = (f"Who has {arp.pdst}? Tell {arp.psrc}" if arp.op == 1 else
                 f"{arp.psrc} is at {arp.hwsrc}" if arp.op == 2 else f"ARP operation {arp.op}")
 
@@ -103,41 +130,48 @@ def parse_packet(packet, number, timestamp=None, analyzer=None):
     # TCP
     # -------------------------
 
-    if packet.haslayer(TCP):
-        src_port = str(packet[TCP].sport)
-        dst_port = str(packet[TCP].dport)
-        tcp_flags = str(packet[TCP].flags)
+    tcp = packet.getlayer(TCP)
+    if tcp is not None:
+        src_port = str(tcp.sport)
+        dst_port = str(tcp.dport)
+        flags_value = int(tcp.flags)
+        tcp_flags = str(tcp.flags)
+        payload_length = tcp_payload_length(tcp)
 
         protocol = "TCP"
 
-        info = tcp_summary(packet[TCP])
+        info = tcp_summary(tcp, payload_length, flags_value)
 
     # -------------------------
     # UDP
     # -------------------------
 
-    elif packet.haslayer(UDP):
-        src_port = str(packet[UDP].sport)
-        dst_port = str(packet[UDP].dport)
+    else:
+        udp = packet.getlayer(UDP)
+        if udp is not None:
+            src_port = str(udp.sport)
+            dst_port = str(udp.dport)
 
-        protocol = "UDP"
+            protocol = "UDP"
 
-        info = f"{src_port} → {dst_port} Len={len(packet[UDP].payload)}"
+            info = f"{src_port} → {dst_port} Len={udp_payload_length(udp)}"
 
-    # -------------------------
-    # ICMP
-    # -------------------------
+        # -------------------------
+        # ICMP
+        # -------------------------
 
-    elif packet.haslayer(ICMP):
-        protocol = "ICMP"
-        icmp_type = int(packet[ICMP].type)
-        info = _ICMP_LABELS.get(icmp_type, f"Type {icmp_type}")
+        else:
+            icmp = packet.getlayer(ICMP)
+            if icmp is not None:
+                protocol = "ICMP"
+                icmp_type = int(icmp.type)
+                info = _ICMP_LABELS.get(icmp_type, f"Type {icmp_type}")
 
     # -------------------------
     # Application layer
     # -------------------------
 
-    if protocol != "TCP" or tcp_payload_length(packet[TCP]):
+    if protocol != "TCP" or payload_length:
         app_protocol, app_info = detect_application(
             packet, protocol, src_port, dst_port
         )
@@ -164,6 +198,6 @@ def parse_packet(packet, number, timestamp=None, analyzer=None):
         icmp_type=icmp_type,
         info=info,
     )
-    if analyzer is not None:
-        analyzer.analyze(result, packet)
+    if analyzer is not None and tcp is not None:
+        analyzer.analyze(result, packet, payload_length, flags_value)
     return result

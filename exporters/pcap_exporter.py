@@ -29,8 +29,10 @@ class PCAPExporter(BaseExporter):
         """Write ``packets`` to ``file_path`` and return how many were saved.
 
         ``packets`` holds either ``PacketInfo`` objects (the app's normal case)
-        or bare link-layer frame bytes. Frames are written as Ethernet, which
-        is what the capture layer stores.
+        or bare link-layer frame bytes. The global header declares the link
+        type the frames actually have, so a capture read off a raw-IP or
+        Linux cooked interface exports as the same thing rather than as
+        Ethernet it never was.
 
         Raises:
             ValueError: if no packets are provided
@@ -38,6 +40,7 @@ class PCAPExporter(BaseExporter):
         if not packets:
             raise ValueError("No packets available to export.")
 
+        written = 0
         with open(file_path, "wb") as handle:
             handle.write(struct.pack(
                 _GLOBAL,
@@ -47,7 +50,7 @@ class PCAPExporter(BaseExporter):
                 0,
                 0,
                 65535,
-                DLT_EN10MB,
+                _link_type(packets),
             ))
             for packet in packets:
                 data, captured_at, wire_length = _frame(packet)
@@ -62,12 +65,29 @@ class PCAPExporter(BaseExporter):
                     max(wire_length, len(data)),
                 ))
                 handle.write(data)
+                written += 1
 
-        return len(packets)
+        # The caller reports this number to the user, so it has to be what the
+        # file actually holds - frames without bytes are skipped above.
+        return written
 
     def get_file_extension(self) -> str:
         """Return ``.pcap``."""
         return ".pcap"
+
+
+def _link_type(packets):
+    """Return the DLT number to declare, taken from the frames themselves.
+
+    The first packet that knows its link type wins: a file holds one kind of
+    frame, and Ethernet is what the capture adapter hands the app whenever
+    nothing recorded a type at all.
+    """
+    for packet in packets:
+        link_type = getattr(packet, "link_type", None)
+        if link_type is not None:
+            return int(link_type)
+    return DLT_EN10MB
 
 
 def _frame(packet):

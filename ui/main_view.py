@@ -1,11 +1,10 @@
 import flet as ft
 
-from ui import theme
+from ui import brand, theme
 from ui.evidence_panel import create_security_panel
 from ui.packet_details import create_packet_details
 from ui.packet_table import create_packet_header, row_height
-from ui.panel import create_panel
-from ui.start_page import create_start_page
+from ui.panel import PANEL_RADIUS, create_panel
 
 TOOL_ICON_SIZE = 18
 FILTER_HEIGHT = 32
@@ -17,37 +16,29 @@ def create_main_view(
     start_capture,
     stop_capture,
     toggle_theme=None,
-    select_interface=None,
-    no_interface_reason=None,
-    admin_notice=None,
+    show_interfaces=None,
+    chooser=None,
+    is_dark=False,
 ):
     # ------------------------------------------------------------------
-    # Page 1: start page (interface list + open capture file)
+    # Live capture view: the one window, Wireshark-style
+    #
+    # Two pages share the window and only one of them is ever on show:
+    # the interface chooser, which owns the whole screen the way Wireshark's
+    # Capture > Interfaces window does, and the capture page built from the
+    # toolbar, the packet table and the two bottom panes.
+    #
+    # The table itself only appears once something is actually being
+    # listened to; until then the capture page shows the welcome panel.
     # ------------------------------------------------------------------
 
-    start = create_start_page(
-        interfaces, selected_interface, select_interface,
-        no_interface_reason, admin_notice,
+    # The chooser is optional so a caller that only wants the dashboard can
+    # build the window without inventing adapters to list.
+    chooser = chooser or ft.Container(expand=True, visible=False)
+
+    interfaces_button = _tool_button(
+        ft.Icons.ROUTER, "Capture interfaces…",
     )
-    # The start page has no toolbar, so it carries its own theme switch;
-    # the application keeps both switches in step.
-    setup_theme_toggle = _theme_switch(toggle_theme)
-    setup_page = ft.Column(
-        expand=True,
-        spacing=0,
-        controls=[
-            ft.Row(alignment=ft.MainAxisAlignment.END,
-                   controls=[setup_theme_toggle]),
-            ft.Container(expand=True, alignment=ft.Alignment.CENTER,
-                         content=start["setup_page"]),
-        ],
-    )
-
-    # ------------------------------------------------------------------
-    # Page 2: live capture
-    # ------------------------------------------------------------------
-
-    back_button = _tool_button(ft.Icons.ARROW_BACK, "Back to interface list")
     start_button = _tool_button(
         ft.Icons.PLAY_ARROW_ROUNDED, "Start capturing packets",
         color=theme.ACCENT, disabled=not interfaces,
@@ -111,8 +102,8 @@ def create_main_view(
     # Two short lines beside the buttons replace the old extra toolbar rows:
     # what is being captured (plus Npcap counters), then the latest message.
     capture_target = _info_text(
-        "No interface selected", color=theme.TEXT, weight=ft.FontWeight.W_600,
-        expand=3,
+        selected_interface or "No interface selected", color=theme.TEXT,
+        weight=ft.FontWeight.W_600, expand=3,
     )
     capture_stats = _info_text("", expand=2)
     status_message = _info_text(
@@ -177,7 +168,7 @@ def create_main_view(
     toolbar = create_panel(ft.Column(spacing=4, controls=[
         ft.Row(spacing=1, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                controls=[
-                   back_button, _tool_separator(),
+                   interfaces_button, _tool_separator(),
                    start_button, stop_button, restart_button,
                    _tool_separator(),
                    open_button, save_button, clear_button,
@@ -198,8 +189,7 @@ def create_main_view(
                    theme_toggle,
                ]),
         find_bar,
-    ]))
-    toolbar.padding = ft.Padding.symmetric(horizontal=8, vertical=3)
+    ]), padding=ft.Padding.symmetric(horizontal=8, vertical=4))
 
     filter_field = ft.TextField(
         hint_text="Display filter · e.g. http, tls, ssh, 8.8.8.8, 443",
@@ -263,7 +253,7 @@ def create_main_view(
             ft.Container(
                 expand=True,
                 border=ft.Border.all(1, theme.BORDER),
-                border_radius=6,
+                border_radius=PANEL_RADIUS,
                 clip_behavior=ft.ClipBehavior.HARD_EDGE,
                 content=ft.Column(expand=True, spacing=0, controls=[
                     packet_header,
@@ -275,7 +265,6 @@ def create_main_view(
         ]),
         # Fixed shares of the height, so alerts can never squeeze the list.
         expand=3,
-        glass=False,
     )
 
     packet_details = create_packet_details()
@@ -286,42 +275,99 @@ def create_main_view(
         controls=[packet_details["view"], security_panel["view"]],
     )
 
-    capture_page = ft.Column(
+    # ------------------------------------------------------------------
+    # Welcome panel: what the window is while no capture is running
+    # ------------------------------------------------------------------
+
+    welcome_hint = ft.Text(
+        "Choose what to listen to and the packet table opens."
+        if interfaces else
+        "Install Npcap and check your network adapter, then restart the app.",
+        size=12,
+        color=theme.MUTED,
+    )
+    welcome_button = ft.Button(
+        "Choose interface…",
+        icon=ft.Icons.ROUTER,
+        bgcolor=theme.ACCENT,
+        color=theme.ON_COLOR,
+        elevation=0,
+        disabled=not interfaces,
+    )
+    welcome_button.on_click = show_interfaces
+    welcome_logo = brand.create_logo(is_dark, size=72)
+    welcome = ft.Container(
         expand=True,
-        spacing=8,
-        controls=[toolbar, packet_panel, bottom_section],
+        alignment=ft.Alignment.CENTER,
+        content=ft.Column(
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=12,
+            controls=[
+                welcome_logo,
+                brand.create_wordmark(size=40),
+                ft.Text(
+                    brand.TAGLINE,
+                    size=15,
+                    italic=True,
+                    color=theme.MUTED,
+                ),
+                welcome_hint,
+                ft.Container(
+                    padding=ft.Padding(top=6),
+                    content=welcome_button,
+                ),
+            ],
+        ),
+    )
+
+    capture_page = ft.Container(
+        expand=True,
+        padding=8,
+        content=ft.Column(
+            expand=True,
+            spacing=8,
+            controls=[welcome, toolbar, packet_panel, bottom_section],
+        ),
     )
 
     # ------------------------------------------------------------------
-    # Root: the body swaps between the start page and the capture page
+    # Root: one window, two pages that take turns owning it
     # ------------------------------------------------------------------
 
-    body = ft.Container(expand=True, content=setup_page)
+    # Only the page being shown is in the tree. Laying both out side by side
+    # would let the toolbar's long row of buttons set the width of the
+    # window's Column, and the chooser would be stretched to match it.
     layout = ft.Container(
         expand=True,
-        padding=8,
-        gradient=ft.LinearGradient(
-            begin=ft.Alignment.TOP_LEFT,
-            end=ft.Alignment.BOTTOM_RIGHT,
-            colors=[theme.BACKGROUND_TOP, theme.BACKGROUND_BOTTOM],
-        ),
-        content=body,
+        # Flat, like the panes on it. The chooser paints its own gradient
+        # because it is meant to read as a full-screen page, not a pane.
+        bgcolor=theme.BACKGROUND,
+        # No padding on the root: the chooser is meant to run edge to edge,
+        # and the capture page carries its own frame instead.
+        content=capture_page,
     )
 
     view_config = {
         "view": layout,
-        "body": body,
         "capture_page": capture_page,
+        "chooser": chooser,
+        "welcome": welcome,
+        "welcome_logo": welcome_logo,
+        "welcome_button": welcome_button,
+        "welcome_hint": welcome_hint,
+        "toolbar": toolbar,
+        "packet_panel": packet_panel,
+        "bottom_section": bottom_section,
+        "interfaces_button": interfaces_button,
         "start_button": start_button,
         "stop_button": stop_button,
-        "back_button": back_button,
         "open_button": open_button,
         "capture_target": capture_target,
         "status_text": status_text,
         "capture_activity": capture_activity,
         "status_box": status_box,
         "theme_toggle": theme_toggle,
-        "setup_theme_toggle": setup_theme_toggle,
         "status_message": status_message,
         "capture_stats": capture_stats,
         "record_status": record_status,
@@ -337,8 +383,6 @@ def create_main_view(
         "empty_description": empty_description,
         "packet_details": packet_details,
         "security_panel": security_panel,
-        "packet_panel_view": packet_panel,
-        "bottom_section": bottom_section,
         "packet_header": packet_header,
         "clear_button": clear_button,
         "follow_live_button": follow_live_button,
@@ -359,10 +403,33 @@ def create_main_view(
         "find_result": find_result,
         "find_close_button": find_close_button,
     }
-    view_config.update(start)
-    # Wrapped above with the theme switch; the body must show the wrapper.
-    view_config["setup_page"] = setup_page
+    set_dashboard_visible(view_config, False)
     return view_config
+
+
+def set_dashboard_visible(controls, visible):
+    """Swap between the welcome panel and the capture dashboard.
+
+    One call owns the pair so the toolbar, the table and the two bottom
+    panes can never disagree about which half of the window is showing.
+    """
+    controls["welcome"].visible = not visible
+    for key in ("toolbar", "packet_panel", "bottom_section"):
+        controls[key].visible = visible
+
+
+def set_window_page(controls, name):
+    """Put one of the two pages in the window.
+
+    ``"interfaces"`` is the full-screen chooser; ``"capture"`` is the packet
+    dashboard. The other page leaves the tree entirely rather than merely
+    hiding, so neither can set a width the other then has to live with.
+    The caller repaints.
+    """
+    controls["view"].content = (
+        controls["chooser"] if name == "interfaces"
+        else controls["capture_page"]
+    )
 
 
 def _tool_button(icon, tooltip, color=None, disabled=False):

@@ -1,26 +1,24 @@
-"""Shared rounded surface used by the start and live pages."""
+"""The one flat surface every pane of the app is built on.
+
+Wireshark's panes are rectangles separated by a hairline, not cards. Blur and
+shadow were also the most expensive thing to repaint on a screen that redraws
+500 rows several times a second.
+"""
 
 import flet as ft
 
 from ui import theme
 
+PANEL_RADIUS = 4
+PANEL_PADDING = ft.Padding.symmetric(horizontal=8, vertical=6)
 
-def create_panel(content, expand=False, glass=True):
+
+def create_panel(content, expand=False, padding=None):
     return ft.Container(
-        bgcolor=theme.GLASS_SURFACE if glass else theme.SURFACE,
-        blur=10 if glass else None,
-        border=ft.Border.all(
-            1, theme.GLASS_BORDER if glass else theme.BORDER
-        ),
-        border_radius=10,
-        padding=10,
+        bgcolor=theme.SURFACE,
+        border=ft.Border.all(1, theme.BORDER),
+        border_radius=PANEL_RADIUS,
+        padding=PANEL_PADDING if padding is None else padding,
         expand=expand,
-        shadow=(
-            ft.BoxShadow(
-                blur_radius=18,
-                color="#1A163655",
-                offset=ft.Offset(0, 5),
-            ) if glass else None
-        ),
         content=content,
     )

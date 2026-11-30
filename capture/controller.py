@@ -20,7 +20,11 @@ class CaptureController:
     def start(self, interface, bpf_filter=None):
 
         if self.sniffer and self.sniffer.running:
-            return
+            # A second Start means a new session, and the session that is
+            # running holds the *previous* filter. Keeping it and telling the
+            # caller "started" is how the dashboard ended up advertising
+            # "filter: udp" while an unfiltered socket fed the table.
+            self.sniffer.stop()
 
         self.sniffer = PacketSniffer(
             interface,
@@ -30,6 +34,8 @@ class CaptureController:
         )
 
         self.tcp_analyzer.reset()
+        # A failed start() raises Npcap's own error through, which is what the
+        # setup page shows under the Start button.
         self.sniffer.start()
 
     # -------------------------------------------------------

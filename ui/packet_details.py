@@ -2,6 +2,7 @@ import flet as ft
 
 from capture.packet_details import decode_packet_details, plain_text
 from ui import theme
+from ui.panel import create_panel
 
 
 def _node_control(node):
@@ -107,20 +108,8 @@ def create_packet_details():
         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         controls=[],
     )
-    view = ft.Container(
-        # Shares the bottom row equally with the security panel.
-        expand=1,
-        bgcolor=theme.GLASS_SURFACE,
-        blur=10,
-        border=ft.Border.all(1, theme.GLASS_BORDER),
-        border_radius=10,
-        padding=10,
-        shadow=ft.BoxShadow(
-            blur_radius=18,
-            color="#1A163655",
-            offset=ft.Offset(0, 5),
-        ),
-        content=ft.Column(
+    view = create_panel(
+        ft.Column(
             spacing=7,
             expand=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -139,6 +128,8 @@ def create_packet_details():
                 content,
             ],
         ),
+        # Shares the bottom row equally with the security panel.
+        expand=1,
     )
     return {"view": view, "title": title, "subtitle": subtitle,
             "follow": follow, "stream_status": stream_status,

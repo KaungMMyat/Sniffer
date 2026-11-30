@@ -41,6 +41,8 @@ class PortScanDetector(BaseDetector):
         )
         # source_ip -> timestamp of last alert
         self._last_alert: Dict[str, float] = {}
+        # Next capture time at which quiet sources are forgotten, in seconds.
+        self._next_sweep = 0.0
 
     # ------------------------------------------------------------------
 
@@ -69,6 +71,8 @@ class PortScanDetector(BaseDetector):
         while packets and packets[0][0] < cutoff:
             packets.popleft()
 
+        self._forget_quiet(cutoff, now)
+
         if len(ports) < self.port_threshold:
             return None
 
@@ -93,10 +97,34 @@ class PortScanDetector(BaseDetector):
 
     # ------------------------------------------------------------------
 
+    def _forget_quiet(self, cutoff: float, now: float) -> None:
+        """Drop every source that cannot be part of the current window.
+
+        A source is only tidied while it keeps sending, so without this every
+        address that ever opened one socket stays in memory - with its SYN
+        packets and their raw frames - until capture restarts.
+        """
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + self.time_window
+
+        for source in list(self._attempts):
+            if not self._attempts[source] or max(
+                self._attempts[source].values()
+            ) < cutoff:
+                del self._attempts[source]
+                self._packets.pop(source, None)
+        for source, alerted_at in list(self._last_alert.items()):
+            if now - alerted_at > self.cooldown:
+                del self._last_alert[source]
+
+    # ------------------------------------------------------------------
+
     def reset(self) -> None:
         self._attempts.clear()
         self._packets.clear()
         self._last_alert.clear()
+        self._next_sweep = 0.0
 
     # ------------------------------------------------------------------
 

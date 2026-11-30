@@ -1,7 +1,7 @@
 [project]
 name = "sniffer"
 version = "0.1.0"
-description = "sniffX - a beginner-friendly network packet analyzer for Windows"
+description = "SniffX - a beginner-friendly network packet analyzer for Windows"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -11,11 +11,23 @@ dependencies = [
 ]
 
 [tool.flet]
-product = "sniffX"
+product = "SniffX"
+# Without this the exe is named after the project ("sniffer.exe"), which is
+# what docs/WINDOWS_EXE_GUIDE.md warns about.
+artifact = "SniffX"
+# Publisher path component, so it keeps the lowercase folder name already used
+# by the recordings directory; org is a path, not a display name.
 org = "sniffX"
+# Both are read by the packer (build_base.py:1365,1368) for the bundle's
+# publisher and legal metadata. `build_number` is deliberately absent: the CLI
+# forwards it verbatim as a `flutter build --build-number` flag on every
+# platform, and that option is not documented for `flutter build windows`.
+company = "KMT"
+copyright = "2026 KMT"
 
 [tool.flet.app]
 module = "app"
 # Development-only code must not reach the packaged app: tools/ holds the test
-# suite and a traffic-generator script, none of which the GUI imports.
-exclude = ["tools", "PROJECT_ANALYSIS.md", ".flet"]
+# suite and a traffic-generator script, none of which the GUI imports, and
+# docs/ is read only by whoever builds the exe.
+exclude = ["tools", "docs", ".flet"]

@@ -52,19 +52,30 @@ class PacketSniffer:
                     store=False,
                     filter=self.bpf_filter,
                 )
-            self.sniffer.start()
             self.running = True
+            # Live before the thread exists: the capture thread can hand over
+            # its first frame as soon as start() returns, and a frame is only
+            # accepted from a session that is running.
+            self.sniffer.start()
             self.last_stats = (0, 0)
             self.bad_frames = 0
-        except Exception as error:
+        except Exception:
             self.running = False
             self.sniffer = None
             self._close_socket()
-            if self.error_callback:
-                self.error_callback(error)
+            # Npcap's own wording - "run as administrator", "adapter not
+            # found" - is what tells the user what to do, so the exception
+            # goes on to the caller instead of a generic "it did not start".
+            # Reporting it here as well would draw the same error twice.
+            raise
 
     # --------------------------------------------------------------------------
     def stop(self):
+
+        # Mute the session before anything else. A capture thread that outlives
+        # the bounded join below would otherwise keep publishing into whatever
+        # list the next session is building.
+        self.running = False
 
         sniffer = self.sniffer
         if sniffer is not None:
@@ -88,12 +99,11 @@ class PacketSniffer:
         if current is not None:
             self.last_stats = current
         self._close_socket()
-        self.running = False
 
     # --------------------------------------------------------------------------
     def stats(self):
         """Return ``(received, dropped)`` for the current/last capture."""
-        if self.running:
+        if self.socket is not None:
             current = read_pcap_stats(self.socket)
             if current is not None:
                 self.last_stats = current
@@ -112,11 +122,19 @@ class PacketSniffer:
     def _packet_handler(self, packet):
         """Deliver one frame to the app without ever raising.
 
-        Scapy reads an exception from this callback as a dead socket: it closes
-        the capture handle and the whole session ends, while the UI still says
-        "Capturing". A malformed frame off the wire is therefore counted and
-        skipped rather than allowed to propagate.
+        The only caller is Scapy's capture thread, which exists between
+        start() and stop(). Scapy reads an exception from this callback as a
+        dead socket: it closes the capture handle and the whole session ends,
+        while the UI still says "Capturing". A malformed frame off the wire is
+        therefore counted and skipped rather than allowed to propagate.
         """
+
+        # Frames from a session that already ended. Npcap's thread is only
+        # joined with a timeout, so a thread that outlives the join belongs to
+        # no capture the UI is showing: publishing its frames made a "udp"
+        # capture keep filling with TCP from the session before it.
+        if not self.running:
+            return
 
         try:
             if self.packet_callback:

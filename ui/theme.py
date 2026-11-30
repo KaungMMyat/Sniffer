@@ -11,20 +11,44 @@ BACKGROUND_TOP = ft.Colors.SURFACE_CONTAINER_LOW
 BACKGROUND_BOTTOM = ft.Colors.SURFACE_CONTAINER_HIGHEST
 SURFACE = ft.Colors.SURFACE
 ON_COLOR = "#FFFFFF"
-GLASS_SURFACE = ft.Colors.with_opacity(0.88, ft.Colors.SURFACE)
-GLASS_BORDER = ft.Colors.with_opacity(0.52, ft.Colors.OUTLINE)
 BORDER = ft.Colors.OUTLINE_VARIANT
 TEXT = ft.Colors.ON_SURFACE
 MUTED = ft.Colors.ON_SURFACE_VARIANT
-ACCENT = "#165AA8"
+# The two bars of the interface page: deep teal along the top, brighter teal
+# along the bottom. They are fixed hex, not Material roles, because a bar that
+# changed with the theme would no longer be the frame that says where the page
+# begins and ends.
+BAR_TOP = "#149496"
+BAR_BOTTOM = "#2EC5C0"
+# Ink that goes on those bars. White is right on the deep top bar but falls
+# under 2:1 on the bright bottom one, so the bottom bar takes a dark teal ink
+# instead; both readings hold in light and dark themes.
+BAR_TOP_INK = "#FFFFFF"
+BAR_BOTTOM_INK = "#073B3D"
+# The accent is the same teal family one step darker than the top bar: at
+# #0F7E80 it still carries white button text above 4.5:1, which #149496
+# itself does not, and it seeds the whole Material scheme so every tinted
+# surface, selection and focus ring follows it.
+ACCENT = "#0F7E80"
 ACCENT_SOFT = ft.Colors.PRIMARY_CONTAINER
-SUCCESS = "#166B53"
+# Green, but pushed clear of the accent: a success colour that sits at the
+# same hue as the accent reads as "selected" rather than "worked".
+SUCCESS = "#1E7A45"
 ERROR = "#B72F3F"
-ERROR_SOFT = ft.Colors.ERROR_CONTAINER
-ROW_HOVER = ft.Colors.SURFACE_CONTAINER_HIGH
 TABLE_HEADER = ft.Colors.SURFACE_CONTAINER_HIGH
 MOTION_FAST_MS = 140
 MOTION_STANDARD_MS = 220
+
+# The traffic bars have to read as yellow in both themes, and one yellow
+# cannot: #FFE01B is brilliant on a dark surface and vanishes into white
+# paper, so light mode gets the same hue pushed down until it contrasts
+# (about 3.6:1 against white, above the 3:1 a graphical object needs).
+TRAFFIC_DARK = "#FFE01B"
+TRAFFIC_LIGHT = "#B37F00"
+
+
+def traffic_color(is_dark):
+    return TRAFFIC_DARK if is_dark else TRAFFIC_LIGHT
 
 PROTOCOL_STYLES = {
     "TCP": ("#1B5DB2", ON_COLOR),
@@ -51,39 +75,54 @@ PROTOCOL_STYLES = {
 }
 
 
-PROTOCOL_ROW_COLORS = {
-    "TCP": "#65A653",
-    "UDP": "#63A4D8",
-    "DNS": "#698DCD",
-    "ICMP": "#AF8FC7",
-    "ICMPv6": "#AF8FC7",
-    "ARP": "#D8BB55",
-    "IPv4": "#8C9BAB",
-    "IPv6": "#8C9BAB",
-    "HTTP": "#49B183",
-    "TLS": "#55A874",
-    "SSH": "#B987B2",
-    "DHCP": "#D8BB55",
-    "QUIC": "#59ACBB",
-    "FTP": "#78A6C9",
-    "SMTP": "#C5AD63",
-    "Telnet": "#9A9A9A",
-    "SMB": "#BF9B78",
-    "MySQL": "#D3AC68",
-    "RDP": "#7A9BC9",
-    "PostgreSQL": "#78A6C9",
-    "NTP": "#63A4D8",
-    "SNMP": "#59ACBB",
-}
+# Protocols with no entry of their own, which is what a bare frame with no
+# dissector shows as, share one slate hue rather than falling back to the
+# page colour and reading as an uncoloured row.
+_DEFAULT_PROTOCOL = "#42566D"
 
 
 def protocol_style(protocol):
-    return PROTOCOL_STYLES.get(protocol, ("#42566D", ON_COLOR))
+    return PROTOCOL_STYLES.get(protocol, (_DEFAULT_PROTOCOL, ON_COLOR))
 
 
-def protocol_row_background(protocol, hovered=False):
-    color = PROTOCOL_ROW_COLORS.get(protocol)
-    if color is None:
-        return ROW_HOVER if hovered else SURFACE
-    # Translucent tints blend with the table surface in either theme.
-    return ft.Colors.with_opacity(0.46 if hovered else 0.32, color)
+def _rgb(value):
+    hex_digits = value.lstrip("#")[:6]
+    return tuple(int(hex_digits[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(color, other, weight):
+    """Blend ``color`` toward ``other``. Weight 0.0 is all of ``color``."""
+    from_rgb, to_rgb = _rgb(color), _rgb(other)
+    return "#{:02X}{:02X}{:02X}".format(*(
+        round(from_rgb[i] + (to_rgb[i] - from_rgb[i]) * weight)
+        for i in range(3)
+    ))
+
+
+# The row hue is the protocol's own identity colour pulled toward the page.
+# A second table of pastel row colours used to sit beside PROTOCOL_STYLES and
+# drifted from it, which is what made a blue TCP badge ride on a green TCP
+# row; deriving the row from the badge colour keeps them the same story.
+# Pulling this far keeps a TCP row unmistakably blue without dropping the
+# body text under 5:1 on any of the twenty-one hues.
+_ROW_PULL_LIGHT = 0.62
+_ROW_PULL_DARK = 0.52
+# Ink for the two row families. Every hue is pulled to the same distance from
+# the page colour, so one ink per theme clears 7:1 against all of them.
+_ROW_INK = {
+    True: ("#EAF1F8", "#B4C3D2"),
+    False: ("#0D1520", "#39434F"),
+}
+
+
+def protocol_row_colors(protocol, is_dark, hovered=False):
+    """Return ``(background, ink, muted ink, hairline)`` for one packet row."""
+    base = PROTOCOL_STYLES.get(protocol, (_DEFAULT_PROTOCOL, ON_COLOR))[0]
+    page = "#000000" if is_dark else "#FFFFFF"
+    pull = _ROW_PULL_DARK if is_dark else _ROW_PULL_LIGHT
+    background = mix(base, page, pull)
+    if hovered:
+        background = mix(background, page, 0.12)
+    hairline = mix(background, "#FFFFFF" if is_dark else "#000000", 0.16)
+    ink, muted = _ROW_INK[bool(is_dark)]
+    return background, ink, muted, hairline

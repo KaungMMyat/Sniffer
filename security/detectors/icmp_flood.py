@@ -39,6 +39,8 @@ class IcmpFloodDetector(BaseDetector):
         )
         # source_ip -> timestamp of last alert
         self._last_alert: Dict[str, float] = {}
+        # Next capture time at which quiet sources are forgotten, in seconds.
+        self._next_sweep = 0.0
 
     # ------------------------------------------------------------------
 
@@ -58,6 +60,8 @@ class IcmpFloodDetector(BaseDetector):
         cutoff = now - self.time_window
         while stamps and stamps[0][0] < cutoff:
             stamps.popleft()
+
+        self._forget_quiet(cutoff, now)
 
         if len(stamps) < self.packet_threshold:
             return None
@@ -84,6 +88,28 @@ class IcmpFloodDetector(BaseDetector):
 
     # ------------------------------------------------------------------
 
+    def _forget_quiet(self, cutoff: float, now: float) -> None:
+        """Drop every source that cannot be part of the current window.
+
+        A source's deque is only trimmed while that source keeps sending, so
+        without this the app remembers every host that ever echoed - and the
+        packet and raw frame behind it - for the rest of the run. On a busy
+        network that is unbounded growth in a program meant to be left open.
+        """
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + self.time_window
+
+        for source, stamps in list(self._requests.items()):
+            if not stamps or stamps[-1][0] < cutoff:
+                del self._requests[source]
+        for source, alerted_at in list(self._last_alert.items()):
+            if now - alerted_at > self.cooldown:
+                del self._last_alert[source]
+
+    # ------------------------------------------------------------------
+
     def reset(self) -> None:
         self._requests.clear()
         self._last_alert.clear()
+        self._next_sweep = 0.0
